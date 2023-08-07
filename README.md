@@ -56,7 +56,7 @@ If this model helped your research, please cite `Prithvi-100M` in your publicati
     doi             = {10.57967/hf/0952},
     month           = aug,
     title           = {{Prithvi-100M}},
-    repository-code = {https://github.com/nasa-impact/Prithvi-100M},
+    repository-code = {https://github.com/NASA-IMPACT/hls-foundation-os},
     year            = {2023}
 }
 ```
