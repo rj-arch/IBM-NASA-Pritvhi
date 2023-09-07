@@ -9,8 +9,7 @@ import torch
 import yaml
 from einops import rearrange
 
-from mae.models_mae import MaskedAutoencoderViT
-
+from Prithvi import MaskedAutoencoderViT
 
 NO_DATA = -9999
 NO_DATA_FLOAT = 0.0001
