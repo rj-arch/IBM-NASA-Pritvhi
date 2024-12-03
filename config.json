@@ -30,7 +30,7 @@
       1154.505683480695
     ],
 
-    "origin_url": "https://github.com/huggingface/pytorch-image-models",
-    "paper_ids": "arXiv:X.X"
+    "origin_url": "https://huggingface.co/ibm-nasa-geospatial/Prithvi-100M",
+    "paper_ids": "arXiv:2310.18660"
   }
 }
