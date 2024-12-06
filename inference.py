@@ -2,21 +2,25 @@ import argparse
 import functools
 import os
 from typing import List, Union
-
+import re
+import datetime
 import numpy as np
+import pandas as pd
 import rasterio
 import torch
 import yaml
 from einops import rearrange
 
-from Prithvi import MaskedAutoencoderViT
+from functools import partial
+from prithvi_mae import PrithviMAE
 
 NO_DATA = -9999
 NO_DATA_FLOAT = 0.0001
-PERCENTILES = (0.1, 99.9)
+OFFSET = 0
+PERCENTILE = 99.9
 
 
-def process_channel_group(orig_img, new_img, channels, data_mean, data_std):
+def process_channel_group(orig_img, new_img, channels, mean, std):
     """Process *orig_img* and *new_img* for RGB visualization. Each band is rescaled back to the
         original range using *data_mean* and *data_std* and then lowest and highest percentiles are
         removed to enhance contrast. Data is rescaled to (0, 1) range and stacked channels_first.
@@ -25,43 +29,36 @@ def process_channel_group(orig_img, new_img, channels, data_mean, data_std):
         orig_img: torch.Tensor representing original image (reference) with shape = (bands, H, W).
         new_img: torch.Tensor representing image with shape = (bands, H, W).
         channels: list of indices representing RGB channels.
-        data_mean: list of mean values for each band.
-        data_std: list of std values for each band.
+        mean: list of mean values for each band.
+        std: list of std values for each band.
 
     Returns:
         torch.Tensor with shape (num_channels, height, width) for original image
         torch.Tensor with shape (num_channels, height, width) for the other image
     """
 
-    stack_c = [], []
+    mean = torch.tensor(np.asarray(mean)[:, None, None])  # C H W
+    std = torch.tensor(np.asarray(std)[:, None, None])
+    orig_img = orig_img[channels, ...]
+    valid_mask = torch.ones_like(orig_img, dtype=torch.bool)
+    valid_mask[orig_img == NO_DATA_FLOAT] = False
 
-    for c in channels:
-        orig_ch = orig_img[c, ...]
-        valid_mask = torch.ones_like(orig_ch, dtype=torch.bool)
-        valid_mask[orig_ch == NO_DATA_FLOAT] = False
+    # Back to original data range
+    orig_img = (orig_img * std[channels]) + mean[channels]
+    new_img = (new_img[channels, ...] * std[channels]) + mean[channels]
 
-        # Back to original data range
-        orig_ch = (orig_ch * data_std[c]) + data_mean[c]
-        new_ch = (new_img[c, ...] * data_std[c]) + data_mean[c]
+    # Rescale (enhancing contrast)
+    max_value = max(3000, np.percentile(orig_img[valid_mask], PERCENTILE))
+    min_value = OFFSET
 
-        # Rescale (enhancing contrast)
-        min_value, max_value = np.percentile(orig_ch[valid_mask], PERCENTILES)
+    orig_img = torch.clamp((orig_img - min_value) / (max_value - min_value), 0, 1)
+    new_img = torch.clamp((new_img - min_value) / (max_value - min_value), 0, 1)
 
-        orig_ch = torch.clamp((orig_ch - min_value) / (max_value - min_value), 0, 1)
-        new_ch = torch.clamp((new_ch - min_value) / (max_value - min_value), 0, 1)
+    # No data as zeros
+    orig_img[~valid_mask] = 0
+    new_img[~valid_mask] = 0
 
-        # No data as zeros
-        orig_ch[~valid_mask] = 0
-        new_ch[~valid_mask] = 0
-
-        stack_c[0].append(orig_ch)
-        stack_c[1].append(new_ch)
-
-    # Channels first
-    stack_orig = torch.stack(stack_c[0], dim=0)
-    stack_rec = torch.stack(stack_c[1], dim=0)
-
-    return stack_orig, stack_rec
+    return orig_img, new_img
 
 
 def read_geotiff(file_path: str):
@@ -78,8 +75,13 @@ def read_geotiff(file_path: str):
     with rasterio.open(file_path) as src:
         img = src.read()
         meta = src.meta
+        try:
+            coords = src.lnglat()
+        except:
+            # Cannot read coords
+            coords = None
 
-    return img, meta
+    return img, meta, coords
 
 
 def save_geotiff(image, output_path: str, meta: dict):
@@ -127,7 +129,7 @@ def load_example(
     metas = []
 
     for file in file_paths:
-        img, meta = read_geotiff(file)
+        img, meta, _ = read_geotiff(file)
 
         # Rescaling (don't normalize on nodata)
         img = np.moveaxis(img, 0, -1)  # channels last for rescaling
@@ -140,7 +142,7 @@ def load_example(
 
     imgs = np.stack(imgs, axis=0)  # num_frames, H, W, C
     imgs = np.moveaxis(imgs, -1, 0).astype("float32")  # C, num_frames, H, W
-    imgs = np.expand_dims(imgs, axis=0)  # add batch dim
+    imgs = np.expand_dims(imgs, axis=0)  # add batch di
 
     return imgs, metas
 
@@ -166,7 +168,7 @@ def run_model(
     with torch.no_grad():
         x = input_data.to(device)
 
-        _, pred, mask = model(x, mask_ratio)
+        _, pred, mask = model(x, mask_ratio=mask_ratio)
 
     # Create mask and prediction images (un-patchify)
     mask_img = (
@@ -207,8 +209,8 @@ def save_rgb_imgs(
             orig_img=input_img[:, t, :, :],
             new_img=rec_img[:, t, :, :],
             channels=channels,
-            data_mean=mean,
-            data_std=std,
+            mean=mean,
+            std=std,
         )
 
         rgb_mask = mask_img[channels, t, :, :] * rgb_orig
@@ -272,11 +274,10 @@ def save_imgs(rec_img, mask_img, mean, std, output_dir, meta_data):
 
 def main(
     data_files: List[str],
-    yaml_file_path: str,
+    config_path: str,
     checkpoint: str,
     output_dir: str,
     rgb_outputs: bool,
-    img_size: int,
     mask_ratio: float = None,
     input_indices: list[int] = None,
 ):
@@ -284,31 +285,17 @@ def main(
 
     # Get parameters --------
 
-    with open(yaml_file_path, "r") as f:
-        params = yaml.safe_load(f)
-
-    # data related
-    train_params = params["train_params"]
-    num_frames = len(data_files)
-    bands = train_params["bands"]
-    mean = train_params["data_mean"]
-    std = train_params["data_std"]
-
-    # model related
-    model_params = params["model_args"]
-    img_size = model_params["img_size"] if img_size is None else img_size
-    depth = model_params["depth"]
-    patch_size = model_params["patch_size"]
-    embed_dim = model_params["embed_dim"]
-    num_heads = model_params["num_heads"]
-    tubelet_size = model_params["tubelet_size"]
-    decoder_embed_dim = model_params["decoder_embed_dim"]
-    decoder_num_heads = model_params["decoder_num_heads"]
-    decoder_depth = model_params["decoder_depth"]
+    import json
+    with open(config_path, "r") as f:
+        config = yaml.safe_load(f)['pretrained_cfg']
 
     batch_size = 1
-
-    mask_ratio = train_params["mask_ratio"] if mask_ratio is None else mask_ratio
+    bands = config['bands']
+    num_frames = len(data_files)
+    mean = config['mean']
+    std = config['std']
+    img_size = config['img_size']
+    mask_ratio = mask_ratio or config['mask_ratio']
 
     print(
         f"\nTreating {len(data_files)} files as {len(data_files)} time steps from the same location\n"
@@ -333,22 +320,12 @@ def main(
 
     # Create model and load checkpoint -------------------------------------------------------------
 
-    model = MaskedAutoencoderViT(
-        img_size=img_size,
-        patch_size=patch_size,
+    config.update(
         num_frames=num_frames,
-        tubelet_size=tubelet_size,
         in_chans=len(bands),
-        embed_dim=embed_dim,
-        depth=depth,
-        num_heads=num_heads,
-        decoder_embed_dim=decoder_embed_dim,
-        decoder_depth=decoder_depth,
-        decoder_num_heads=decoder_num_heads,
-        mlp_ratio=4.0,
-        norm_layer=functools.partial(torch.nn.LayerNorm, eps=1e-6),
-        norm_pix_loss=False,
     )
+
+    model = PrithviMAE(**config)
 
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"\n--> Model has {total_params:,} parameters.\n")
@@ -357,8 +334,9 @@ def main(
 
     state_dict = torch.load(checkpoint, map_location=device)
     # discard fixed pos_embedding weight
-    del state_dict["pos_embed"]
-    del state_dict["decoder_pos_embed"]
+    for k in list(state_dict.keys()):
+        if 'pos_embed' in k:
+            del state_dict[k]
     model.load_state_dict(state_dict, strict=False)
     print(f"Loaded checkpoint from {checkpoint}")
 
@@ -463,41 +441,39 @@ if __name__ == "__main__":
 
     parser.add_argument(
         "--data_files",
-        required=True,
         type=str,
         nargs="+",
+        default=["examples/HLS.L30.T13REN.2018013T172747.v2.0.B02.B03.B04.B05.B06.B07_cropped.tif",
+                 "examples/HLS.L30.T13REN.2018029T172738.v2.0.B02.B03.B04.B05.B06.B07_cropped.tif",
+                 "examples/HLS.L30.T13REN.2018061T172724.v2.0.B02.B03.B04.B05.B06.B07_cropped.tif"
+                 ],
         help="Path to the data files. Assumes multi-band files.",
     )
     parser.add_argument(
-        "--yaml_file_path",
+        "--config_path",
+        "-c",
         type=str,
-        required=True,
-        help="Path to yaml file containing model training parameters.",
+        default="config.json",
+        help="Path to json file containing model training parameters.",
     )
     parser.add_argument(
         "--checkpoint",
-        required=True,
         type=str,
+        default="Prithvi_EO_V1_100M.pt",
         help="Path to a checkpoint file to load from.",
     )
     parser.add_argument(
         "--output_dir",
-        required=True,
         type=str,
+        default="output",
         help="Path to the directory where to save outputs.",
     )
     parser.add_argument(
         "--mask_ratio",
-        default=None,
+        default=0.75,
         type=float,
         help="Masking ratio (percentage of removed patches). "
         "If None (default) use same value used for pretraining.",
-    )
-    parser.add_argument(
-        "--img_size",
-        default=224,
-        type=int,
-        help="Image size to be used with model. Defaults to 224",
     )
     parser.add_argument(
         "--input_indices",
