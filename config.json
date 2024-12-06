@@ -1,5 +1,5 @@
 {
-  "architecture": "prithvi_vit_100",
+  "architecture": "prithvi_eo_v1_100",
   "num_features": 768,
   "pretrained_cfg": {
     "img_size": 224,
@@ -13,6 +13,7 @@
     "decoder_depth": 8,
     "decoder_num_heads": 16,
     "mlp_ratio": 4,
+    "mask_ratio": 0.75,
     "bands": ["B02", "B03", "B04", "B05", "B06", "B07"],
     "mean": [
       775.2290211032589,
@@ -31,7 +32,7 @@
       1154.505683480695
     ],
 
-    "origin_url": "https://huggingface.co/ibm-nasa-geospatial/Prithvi-100M",
+    "origin_url": "https://huggingface.co/ibm-nasa-geospatial/Prithvi-EO-1.0-100M",
     "paper_ids": "arXiv:2310.18660"
   }
 }
