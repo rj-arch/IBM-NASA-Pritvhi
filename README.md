@@ -1,5 +1,7 @@
 ---
 license: apache-2.0
+library_name: pytorch
+pipeline_tag: image-feature-extraction
 tags:
 - Pytorch
 - Geospatial
@@ -9,6 +11,8 @@ tags:
 
 ### Model and Inputs
 Prithvi-EO-1.0 is a first-of-its-kind temporal Vision transformer pre-trained by the IBM and NASA team on contiguous US Harmonised Landsat Sentinel 2 (HLS) data. The model adopts a self-supervised encoder developed with a ViT architecture and Masked AutoEncoder (MAE) learning strategy, with an MSE loss function. The model includes spatial attention across multiple patches and also temporal attention for each patch.
+
+More information can be found in the paper [TerraTorch: The Geospatial Foundation Models Toolkit](https://huggingface.co/papers/2503.20563).
 
 ![](GFM.png)
 
